@@ -22,7 +22,7 @@ jobs:
     services:
       # Set up Neo4j service for graph database and vector search
       neo4j:
-        image: neo4j:2025.03.0-enterprise
+        image: neo4j:5.13-enterprise
         env:
           NEO4J_AUTH: neo4j/memento_password
           NEO4J_ACCEPT_LICENSE_AGREEMENT: yes
