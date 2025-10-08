@@ -1,0 +1,91 @@
+import { Handler } from '../../../types/Handler';
+import { Neo4jDriver } from '../../../storage/neo4j/Neo4jDriver';
+
+interface RecallInput {
+  query: string;
+  maxDepth?: number;
+  limit?: number;
+}
+
+export const recall: Handler = async (input: RecallInput) => {
+  const driver = Neo4jDriver.getInstance();
+  const session = driver.session();
+
+  try {
+    // Default max depth and limit
+    const maxDepth = input.maxDepth || 2;
+    const limit = input.limit || 10;
+
+    // Construct a flexible query that:
+    // 1. Searches for entities matching the query
+    // 2. Retrieves related entities and their observations
+    // 3. Allows for traversing relationships up to a certain depth
+    const recallQuery = `
+      CALL {
+        // Find entities matching the query
+        MATCH (startEntity:Entity)
+        WHERE
+          startEntity.name CONTAINS $query OR
+          $query IN startEntity.entityType
+
+        // Expand to related entities and observations
+        WITH startEntity
+        CALL apoc.path.expand(startEntity, 'RELATES|HAS_OBSERVATION', null, 1, ${maxDepth})
+        YIELD path
+
+        UNWIND nodes(path) AS node
+        WITH DISTINCT node
+
+        // Collect entity details
+        WHERE node:Entity OR node:Observation OR node:Context
+
+        RETURN
+          CASE
+            WHEN node:Entity THEN {
+              type: 'Entity',
+              id: node.id,
+              name: node.name,
+              entityType: node.entityType
+            }
+            WHEN node:Observation THEN {
+              type: 'Observation',
+              id: node.id,
+              text: node.text,
+              createdAt: node.createdAt
+            }
+            WHEN node:Context THEN {
+              type: 'Context',
+              id: node.id,
+              text: node.text,
+              createdAt: node.createdAt
+            }
+          END AS item
+        LIMIT ${limit}
+      }
+      RETURN collect(item) AS recalledItems
+    `;
+
+    const result = await session.run(recallQuery, { query: input.query });
+
+    // Process the results
+    const recalledItems = result.records[0]?.get('recalledItems') || [];
+
+    return {
+      success: true,
+      message: 'Information successfully recalled',
+      data: {
+        items: recalledItems,
+        count: recalledItems.length
+      }
+    };
+  } catch (error) {
+    console.error('Error in recall handler:', error);
+    return {
+      success: false,
+      message: 'Failed to recall information',
+      error: error instanceof Error ? error.message : 'Unknown error'
+    };
+  } finally {
+    await session.close();
+  }
+};

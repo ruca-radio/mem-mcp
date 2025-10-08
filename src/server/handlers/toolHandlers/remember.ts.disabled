@@ -1,0 +1,159 @@
+import { logger } from '../../../utils/logger.js';
+import { Handler } from '../../../types/Handler.js';
+import { Neo4jDriver } from '../../../storage/neo4j/Neo4jDriver.js';
+import { v4 as uuidv4 } from 'uuid';
+
+interface RememberInput {
+  context: string;
+  entities?: Array<{
+    name: string;
+    entityType: string;
+    observations?: string[];
+  }>;
+  relations?: Array<{
+    from: string;
+    to: string;
+    relationType: string;
+  }>;
+}
+
+export const remember: Handler = async (input: RememberInput) => {
+  const driver = Neo4jDriver.getInstance();
+  const session = driver.session();
+  let tx;
+
+  try {
+    // Start a transaction
+    tx = session.beginTransaction();
+
+    // Store entities
+    const storedEntities: Record<string, string> = {};
+    if (input.entities) {
+      for (const entity of input.entities) {
+        const entityId = uuidv4();
+
+        // Create entity node
+        const createEntityQuery = `
+          CREATE (e:Entity {
+            id: $id,
+            name: $name,
+            entityType: $entityType
+          })
+          RETURN e.id as id
+        `;
+
+        await tx.run(createEntityQuery, {
+          id: entityId,
+          name: entity.name,
+          entityType: entity.entityType,
+        });
+
+        // Store the generated ID for later use in relations
+        storedEntities[entity.name] = entityId;
+
+        // Add observations if any
+        if (entity.observations && entity.observations.length > 0) {
+          for (const observation of entity.observations) {
+            const observationQuery = `
+              MATCH (e:Entity {id: $entityId})
+              CREATE (o:Observation {
+                id: $obsId,
+                text: $observationText,
+                createdAt: datetime()
+              })
+              CREATE (e)-[:HAS_OBSERVATION]->(o)
+            `;
+            await tx.run(observationQuery, {
+              entityId: entityId,
+              obsId: uuidv4(),
+              observationText: observation,
+            });
+          }
+        }
+      }
+    }
+
+    // Store relations
+    if (input.relations) {
+      for (const relation of input.relations) {
+        // Ensure both entities exist in storedEntities
+        if (!storedEntities[relation.from] || !storedEntities[relation.to]) {
+          throw new Error(
+            `Entities for relation must be defined first: ${relation.from} -> ${relation.to}`
+          );
+        }
+
+        const relationQuery = `
+          MATCH (from:Entity {id: $fromId}), (to:Entity {id: $toId})
+          CREATE (from)-[r:RELATES {
+            id: $relationId,
+            type: $relationType,
+            createdAt: datetime()
+          }]->(to)
+          RETURN r
+        `;
+
+        await tx.run(relationQuery, {
+          fromId: storedEntities[relation.from],
+          toId: storedEntities[relation.to],
+          relationId: uuidv4(),
+          relationType: relation.relationType,
+        });
+      }
+    }
+
+    // Store context if provided
+    if (input.context) {
+      const contextQuery = `
+        CREATE (c:Context {
+          id: $contextId,
+          text: $contextText,
+          createdAt: datetime()
+        })
+      `;
+      await tx.run(contextQuery, {
+        contextId: uuidv4(),
+        contextText: input.context,
+      });
+    }
+
+    // Commit the transaction
+    await tx.commit();
+
+    logger.info('Information successfully remembered', {
+      entitiesStored: input.entities?.length || 0,
+      relationsStored: input.relations?.length || 0,
+      contextStored: !!input.context,
+    });
+
+    return {
+      success: true,
+      message: 'Information successfully remembered',
+      details: {
+        entitiesStored: input.entities?.length || 0,
+        relationsStored: input.relations?.length || 0,
+        contextStored: !!input.context,
+      },
+    };
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    logger.error('Error in remember handler', err);
+
+    // Rollback the transaction in case of error
+    if (tx) {
+      try {
+        await tx.rollback();
+      } catch (rollbackError) {
+        logger.error('Failed to rollback transaction', rollbackError);
+      }
+    }
+
+    return {
+      success: false,
+      message: 'Failed to remember information',
+      error: err.message,
+    };
+  } finally {
+    await session.close();
+  }
+};
